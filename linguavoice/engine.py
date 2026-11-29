@@ -42,6 +42,8 @@ class GPTSoVITSBackend:
         import numpy as np
         import soundfile as sf
         import torch
+        from .english_frontend import apply_english_pronunciation_fixes
+        apply_english_pronunciation_fixes()
         from TTS_infer_pack.TTS import TTS, TTS_Config
         from voice_profiles import apply_voice_profile
         # The optional accelerator sets process-wide precision on import. Load it before
