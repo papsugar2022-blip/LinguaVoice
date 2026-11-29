@@ -333,6 +333,48 @@ def latest_release():
     return max(choices)
 
 
+def fetch_update(tag, report, cancelled):
+    number = version_number(tag)
+    if not number or not re.fullmatch(r'v[0-9]+[.][0-9]+[.][0-9]+(?:-preview)?', tag):
+        raise ValueError('更新版本无效')
+    name = 'LinguaVoice-Setup-v' + '.'.join(map(str, number)) + '.exe'
+    api = 'https://api.github.com/repos/papsugar2022-blip/LinguaVoice/releases/tags/' + tag
+    with urllib.request.urlopen(urllib.request.Request(api, headers={'User-Agent':'LinguaVoice'}), timeout=20) as response:
+        release = json.load(response)
+    asset = next(a for a in release['assets'] if a['name'] == name)
+    checksum = asset.get('digest') or ''
+    if release['tag_name'] != tag or release['draft'] or not re.fullmatch(r'sha256:[0-9a-f]{64}', checksum):
+        raise ValueError('无法验证新版安装包')
+    if not 0 < asset['size'] <= 128 * 1024**2:
+        raise ValueError('安装包大小异常')
+    cache = Path(os.environ['LOCALAPPDATA'])/'LinguaVoice'/'updates'/tag
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache/name
+    if target.is_file() and digest(target) == checksum[7:]:
+        return target
+    import tempfile
+    url = 'https://api.github.com/repos/papsugar2022-blip/LinguaVoice/releases/assets/' + str(int(asset['id']))
+    req = urllib.request.Request(url+'?download='+str(time.time_ns()), headers={'Accept':'application/octet-stream','User-Agent':'LinguaVoice'})
+    with tempfile.NamedTemporaryFile(dir=cache, suffix='.part', delete=False) as temp:
+        partial = Path(temp.name)
+    try:
+        received = 0
+        with urllib.request.urlopen(req, timeout=40) as response, partial.open('wb') as stream:
+            while block := response.read(256*1024):
+                if cancelled.is_set():raise InterruptedError('更新已取消')
+                received += len(block)
+                if received > asset['size']:raise ValueError('安装包大小异常')
+                stream.write(block)
+                report(f'正在下载更新 {received/asset["size"]:.0%}')
+        if received != asset['size'] or digest(partial) != checksum[7:]:
+            raise ValueError('更新文件校验失败，请重试')
+        os.replace(partial,target)
+        return target
+    finally:
+        partial.unlink(missing_ok=True)
+
+
+
 def main():
     import webbrowser
     window=tk.Tk();window.title('LinguaVoice · 安装与更新');window.geometry('820x680');window.minsize(780,650)
@@ -350,7 +392,8 @@ def main():
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,r'Software\LinguaVoice') as key:
             default=winreg.QueryValueEx(key,'InstallPath')[0]
     except OSError:pass
-    location=tk.StringVar(value=default)
+    handoff = len(sys.argv)==5 and sys.argv[1]=='--apply-update' and all(x in ('0','1') for x in sys.argv[3:])
+    location=tk.StringVar(value=sys.argv[2] if handoff else default)
     notices=tk.StringVar(value='先选择安装目录。检查更新只查询版本，不会开始安装或下载模型。')
     messages=queue.Queue();cancelled=threading.Event();running=False;checking=False
     targetbox=ttk.LabelFrame(frame,text='安装目录',padding=10);targetbox.pack(fill='x',pady=(0,12))
@@ -412,6 +455,23 @@ def main():
             try:messages.put(('release',latest_release()))
             except Exception:messages.put(('check_error','检查更新失败，可能是网络暂时无法访问 GitHub。可以稍后重试，或打开下载页。'))
         threading.Thread(target=worker,daemon=True).start()
+    def update(tag):
+        nonlocal running
+        if running or checking:return
+        running=True;cancelled.clear();refresh()
+        cancel.config(state='normal',text='取消更新')
+        notices.set('正在获取并校验新版安装器…')
+        target=str(Path(location.get()).resolve())
+        options=[str(int(extra.get())),str(int(qwen.get()))]
+        def worker():
+            try:
+                exe=fetch_update(tag,lambda msg:messages.put(('progress',msg)),cancelled)
+                if cancelled.is_set():raise InterruptedError('更新已取消')
+                subprocess.Popen([str(exe),'--apply-update',target,*options],
+                                 env={**os.environ,'PYINSTALLER_RESET_ENVIRONMENT':'1'})
+                messages.put(('handoff',None))
+            except Exception as exc:messages.put(('done',f'更新未完成，可重试。{exc}'))
+        threading.Thread(target=worker,daemon=True).start()
     def stop():
         cancelled.set();cancel.config(state='disabled',text='正在取消…')
         notices.set('正在取消，请等当前步骤停止；已下载的文件保留，方便下次继续。')
@@ -436,12 +496,13 @@ def main():
         try:
             while True:
                 kind,value=messages.get_nowait()
+                if kind=='handoff':window.destroy();return
                 if kind=='release':
                     checking=False;number,tag=value;refresh()
                     current=source_version(location.get())
                     if number>version_number(package):
-                        notices.set(f'发现新版 {tag}。请点“下载新版安装包”，下载后运行，选择原目录更新。')
-                        download_button.config(text='下载新版安装包',command=lambda t=tag:webbrowser.open(RELEASES_URL+'/tag/'+t))
+                        notices.set(f'发现新版 {tag}。点击“一键更新”，程序会自动下载、校验并安装。')
+                        download_button.config(text='一键更新',command=lambda t=tag:update(t))
                     elif number<version_number(package):
                         notices.set(f'GitHub 最新发布为 {tag}；此安装包 {package} 比公开版本更新。')
                     elif current and version_number(current)<version_number(package):
@@ -456,6 +517,9 @@ def main():
     def close():
         if running:stop()
         else:window.destroy()
+    if handoff:
+        extra.set(sys.argv[3]=='1');qwen.set(sys.argv[4]=='1');window.after(200,begin)
+    else:window.after(300,check_update)
     window.protocol('WM_DELETE_WINDOW',close);window.after(150,poll);window.mainloop()
 
 
